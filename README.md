@@ -126,12 +126,22 @@ flowchart LR
 - `.env.example` — 环境变量模板（需复制为 `.env` 并填入 `JEV_API_KEY`）
 - `film/` — 项目复盘视频的生成脚本（edge-tts 配音、numpy 合成 BGM、ffmpeg 合成）
 
-### 本地依赖仓库中的关键改动（`.gitignore` 已忽略，需各自单独维护）
+### 本地依赖仓库中的改动（已导出到 `patches/`）
 
-| 仓库 | 改动文件 | 说明 |
+第三方仓库本身被 `.gitignore` 忽略，所有必要的改动与新增源码都已导出到 `patches/` 目录，方便复现：
+
+| 目录 / 文件 | 基于 Commit | 说明 |
 | --- | --- | --- |
-| `llama.cpp-omni/` | `src/llama-moe-slot.cpp`、`tools/omni/omni.{h,cpp}`、`tools/server/server-omni.cpp` | Windows MSVC 兼容、`pending_speak_text` 强灌通道、`2 token / 9 bytes` TTS 分块、`/v1/stream/break`、`force_listen`、`0xC0000005` 崩溃与 `sink.done()` 修复 |
-| `MiniCPM-o-Demo/` | `core/processors/cpp_backend.py`、`worker.py`、`gateway.py`、`gateway_modules/{app_registry,pi_bridge,jev_router}.py`、`static/duplex/lib/duplex-session.js`、`static/pi-voice/*` | 中文双工提示词与参数、`speak_text` 队列、Pi 执行桥接（含超时/上限与极简纯中文口语摘要）、Jev 语义路由、`setPlaybackHold` 本地缓冲、预录垫话 WAV 与全视口 `/pi_voice` 页面 |
+| `patches/llama.cpp-omni/spiritdive.patch` | `a64932ec615e1463158129feaf2f0752d0c07a2e` | 修改 `src/llama-moe-slot.cpp`、`tools/omni/omni.{h,cpp}`、`tools/server/server-omni.cpp`：Windows MSVC 兼容、`pending_speak_text` 强灌通道、`2 token / 9 bytes` TTS 分块、`/v1/stream/break`、`force_listen`、`0xC0000005` 崩溃与 `sink.done()` 修复 |
+| `patches/MiniCPM-o-Demo/spiritdive.patch` | `9af4308a93ca889ddf5c7c7bde1bcfbb6ff9b147`（`Comni`） | 修改 `core/processors/cpp_backend.py`、`worker.py`、`gateway.py`、`gateway_modules/app_registry.py`、`static/duplex/lib/duplex-session.js`、`static/audio-duplex/*`、`static/index.html` |
+| `patches/MiniCPM-o-Demo/files/` | 新增文件 | `gateway_modules/{pi_bridge,jev_router}.py`、`static/pi-voice/{pi_voice.html,pi-voice.css,pi-voice-app.js}` 与预录原生垫话 `static/pi-voice/fillers/filler_{1,2}.wav` |
+| `patches/apply_patches.ps1` | — | 一键将上述 patch 与新增文件应用到新克隆的两个仓库中 |
+
+一键应用补丁：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\patches\apply_patches.ps1
+```
 
 ---
 
