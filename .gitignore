@@ -1,0 +1,36 @@
+# 密钥与本地配置
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python 环境
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# 模型权重（体积大，需自行下载）
+models/
+
+# 第三方仓库克隆（本地有改动，单独管理）
+MiniCPM-o-Demo/
+llama.cpp-omni/
+
+# IDE / 编辑器
+.vscode/
+.idea/
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+
+# film/ 生成的中间产物
+film/f*.png
+film/check.png
+film/*.mp3
+film/*.wav
+film/frames.txt
+film/all.txt
+film/[0-9]*.mp4
