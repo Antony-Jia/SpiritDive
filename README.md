@@ -2,6 +2,8 @@
 
 本地全双工语音助手实验：MiniCPM-o 4.5（llama.cpp-omni）负责听说，外部模型服务负责语义路由与网页查询。
 
+![界面截图](screenshot.png)
+
 ## 组成
 
 - `start_voice.bat` / `start_voice.ps1` — 一键启动 worker + gateway + C++ 推理引擎
