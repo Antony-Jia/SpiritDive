@@ -1,0 +1,407 @@
+diff --git a/core/processors/cpp_backend.py b/core/processors/cpp_backend.py
+index 8979f9c..7189caa 100644
+--- a/core/processors/cpp_backend.py
++++ b/core/processors/cpp_backend.py
+@@ -17,6 +17,7 @@ import sys
+ import io
+ import gc
+ import json
++from collections import deque
+ import time
+ import base64
+ import shutil
+@@ -40,10 +41,10 @@ _AUDIO_OUTPUT_SR = 24000
+ # System prompt 模板 — 来自 modeling_minicpmo.py audio_assistant 模式
+ # key: (duplex, lang) → (voice_clone_prompt, assistant_prompt)
+ _SYSTEM_PROMPTS: Dict[tuple, Dict[str, str]] = {
+-    # 双工模式 — 语言无关，固定英文 prompt
++    # 双工模式 — 中文（短促清晰的纯中文对话约束；工具调度由 Jev 路由与后台 Pi 负责）
+     (True, "zh"): {
+-        "voice_clone_prompt": "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>",
+-        "assistant_prompt":   "<|audio_end|><|im_end|>\n",
++        "voice_clone_prompt": "<|im_start|>system\n你是一个全程只说自然简体中文的实时全双工语音助手，吐字清晰、用词简单直白，不要说英文。\n<|audio_start|>",
++        "assistant_prompt":   "<|audio_end|>每次回复严格控制在1到2个短句内，说完立刻自然停顿等待用户，不要长篇大论、不要自言自语，也不要编造听不懂的内容。<|im_end|>\n",
+     },
+     (True, "en"): {
+         "voice_clone_prompt": "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>",
+@@ -225,7 +226,12 @@ class CppBackendWorker:
+         self._last_duplex_mode: Optional[bool] = None
+         self._last_media_type: int = 2
+         self._last_lang: str = "zh"
+-        self._duplex_length_penalty: float = 1.1
++        self._duplex_length_penalty: float = 1.05
++        self._duplex_listen_prob_scale: float = 0.96
++        self._pending_inject_text: Optional[str] = None
++        self._inject_speak_nudge: int = 0
++        self._pending_speak_queue: deque = deque()
++        self._inject_lock = threading.Lock()
+ 
+         self._duplex_chunk_counter: int = 0
+         self._current_session_id: Optional[str] = None
+@@ -310,6 +316,25 @@ class CppBackendWorker:
+         os.makedirs(os.path.join(self._output_dir, "llm_debug"), exist_ok=True)
+         return system_prompt_text or "Streaming Duplex Conversation."
+ 
++    def queue_speak_text(self, text: str) -> None:
++        """Queue exact text for teacher-forced native MiniCPM-o TTS synthesis in duplex mode."""
++        cleaned = (text or "").strip()
++        if not cleaned:
++            return
++        with self._inject_lock:
++            self._pending_speak_queue.append(cleaned)
++        logger.info("Queued teacher-forced speak_text (%d chars, qlen=%d)", len(cleaned), len(self._pending_speak_queue))
++
++    def queue_inject_text(self, text: str, nudge_chunks: int = 5) -> None:
++        """Queue a text prompt to inject into the next duplex_prefill chunk so the model speaks it natively."""
++        cleaned = (text or "").strip()
++        if not cleaned:
++            return
++        with self._inject_lock:
++            self._pending_inject_text = cleaned
++            self._inject_speak_nudge = max(0, int(nudge_chunks))
++        logger.info("Queued inject_text for duplex (%d chars, nudge=%d)", len(cleaned), self._inject_speak_nudge)
++
+     def duplex_prefill(
+         self,
+         audio_waveform: Optional[np.ndarray] = None,
+@@ -330,7 +355,10 @@ class CppBackendWorker:
+             temp_image = self._save_pil_image_to_temp(frame_list[0], f"duplex_{cnt}")
+             n_vision_images = 1
+ 
+-        self._call_prefill(temp_audio, temp_image, cnt, max_slice_nums)
++        with self._inject_lock:
++            inject_text = self._pending_inject_text or ""
++            self._pending_inject_text = None
++        self._call_prefill(temp_audio, temp_image, cnt, max_slice_nums, text=inject_text)
+ 
+         if frame_list and len(frame_list) > 1:
+             for i, frame in enumerate(frame_list[1:], 1):
+@@ -347,12 +375,27 @@ class CppBackendWorker:
+ 
+         t0 = time.perf_counter()
+ 
++        speak_text = ""
++        with self._inject_lock:
++            if self._pending_speak_queue:
++                speak_text = self._pending_speak_queue.popleft()
++            use_nudge = (not force_listen) and (not speak_text) and (self._inject_speak_nudge > 0)
++            if use_nudge:
++                self._inject_speak_nudge -= 1
++        effective_lps = 0.15 if use_nudge else float(self._duplex_listen_prob_scale)
++
++        payload_json = {
++            "stream": True,
++            "length_penalty": float(self._duplex_length_penalty),
++            "listen_prob_scale": effective_lps,
++            "force_listen": bool(force_listen) and not bool(speak_text),
++        }
++        if speak_text:
++            payload_json["speak_text"] = speak_text
++
+         resp = self._http_client.post(
+             f"{self._cpp_server_url}/v1/stream/decode",
+-            json={
+-                "stream": True,
+-                "length_penalty": float(self._duplex_length_penalty),
+-            },
++            json=payload_json,
+             timeout=600.0,
+         )
+ 
+@@ -387,6 +430,9 @@ class CppBackendWorker:
+                 #     end_of_turn = True
+ 
+         text = "".join(texts)
++        if not is_listen or text:
++            with self._inject_lock:
++                self._inject_speak_nudge = 0
+         cost_all_ms = (time.perf_counter() - t0) * 1000
+ 
+         return DuplexGenerateResult(
+@@ -763,7 +809,10 @@ class CppBackendWorker:
+             temp_image = self._save_pil_image_to_temp(frame_list[0], f"hdomni_{cnt}")
+             n_vision_images = 1
+ 
+-        self._call_prefill(temp_audio, temp_image, cnt, max_slice_nums)
++        with self._inject_lock:
++            inject_text = self._pending_inject_text or ""
++            self._pending_inject_text = None
++        self._call_prefill(temp_audio, temp_image, cnt, max_slice_nums, text=inject_text)
+ 
+         if frame_list and len(frame_list) > 1:
+             for i, frame in enumerate(frame_list[1:], 1):
+@@ -1007,10 +1056,14 @@ class CppBackendWorker:
+         candidates = []
+         if is_win:
+             candidates += [
++                os.path.join(self.llamacpp_root, "build", "bin", "Release", "llama-omni-server.exe"),
++                os.path.join(self.llamacpp_root, "build", "bin", "llama-omni-server.exe"),
+                 os.path.join(self.llamacpp_root, "build", "bin", "Release", "llama-server.exe"),
+                 os.path.join(self.llamacpp_root, "build", "bin", "llama-server.exe"),
+             ]
+         candidates += [
++            os.path.join(self.llamacpp_root, "build/bin/llama-omni-server"),
++            os.path.join(self.llamacpp_root, "build/bin/Release/llama-omni-server"),
+             os.path.join(self.llamacpp_root, "build/bin/llama-server"),
+             os.path.join(self.llamacpp_root, "build/bin/Release/llama-server"),
+         ]
+diff --git a/gateway.py b/gateway.py
+index c79a836..94f39c4 100644
+--- a/gateway.py
++++ b/gateway.py
+@@ -16,6 +16,12 @@
+ import os
+ import re
+ import json
++import mimetypes
++
++# Windows registry may map .js to text/plain, which breaks ES module loading in browsers
++mimetypes.add_type("application/javascript", ".js")
++mimetypes.add_type("application/javascript", ".mjs")
++mimetypes.add_type("text/css", ".css")
+ import asyncio
+ import argparse
+ import logging
+@@ -79,6 +85,10 @@ def _sanitize_session_id(session_id: str) -> str:
+ worker_pool: Optional[WorkerPool] = None
+ ref_audio_registry: Optional[RefAudioRegistry] = None
+ app_registry: AppRegistry = AppRegistry()
++from gateway_modules.pi_bridge import PiBridge
++from gateway_modules.jev_router import JevRouter
++pi_bridge: PiBridge = PiBridge()
++jev_router: JevRouter = JevRouter()
+ 
+ # 配置（通过 main() 传入）
+ GATEWAY_CONFIG: Dict[str, Any] = {}
+@@ -1593,6 +1603,71 @@ async def audio_duplex():
+     return HTMLResponse("<h1>Audio Duplex</h1><p>Page not found</p>")
+ 
+ 
++@app.get("/pi_voice", response_class=HTMLResponse)
++async def pi_voice():
++    """语音双工 × Pi Agent Harness 联动控制台（新页面）"""
++    if not app_registry.is_enabled("pi_voice"):
++        return RedirectResponse(url="/", status_code=302)
++    page_path = os.path.join(static_dir, "pi-voice", "pi_voice.html")
++    if os.path.exists(page_path):
++        return FileResponse(page_path)
++    return HTMLResponse("<h1>Pi Agent Voice</h1><p>Page not found</p>", status_code=404)
++
++
++@app.get("/api/pi/status")
++async def api_pi_status():
++    return pi_bridge.get_status()
++
++
++@app.get("/api/pi/router_status")
++async def api_pi_router_status():
++    return jev_router.get_status()
++
++
++@app.post("/api/pi/route")
++async def api_pi_route(request: Request):
++    body = await request.json()
++    return await jev_router.classify(
++        text=body.get("text", ""),
++        dialogue_context=body.get("dialogue_context", ""),
++        threshold=body.get("threshold"),
++    )
++
++
++@app.get("/api/pi/history")
++async def api_pi_history():
++    return {"tasks": pi_bridge.get_history()}
++
++
++@app.post("/api/pi/stop")
++async def api_pi_stop():
++    return await pi_bridge.stop_active()
++
++
++@app.post("/api/pi/run")
++async def api_pi_run(request: Request):
++    body = await request.json()
++    return StreamingResponse(
++        pi_bridge.run_stream(
++            prompt=body.get("prompt", ""),
++            source=body.get("source", "manual"),
++            mode=body.get("mode", "browser"),
++            provider=body.get("provider", "deepseek"),
++            model=body.get("model", "deepseek-flash"),
++            cwd=body.get("cwd", "D:/Code/SpiritDive"),
++            thinking=body.get("thinking", "off"),
++            dialogue_context=body.get("dialogue_context", ""),
++            keep_session=bool(body.get("keep_session", False)),
++            session_id=body.get("session_id"),
++        ),
++        media_type="text/event-stream",
++        headers={
++            "Cache-Control": "no-cache",
++            "X-Accel-Buffering": "no",
++        },
++    )
++
++
+ @app.get("/mobile-omni", include_in_schema=False)
+ async def mobile_omni_redirect():
+     """移动版 Omni 入口重定向到带尾斜杠版本"""
+diff --git a/gateway_modules/app_registry.py b/gateway_modules/app_registry.py
+index e71576a..6e6393d 100644
+--- a/gateway_modules/app_registry.py
++++ b/gateway_modules/app_registry.py
+@@ -47,6 +47,7 @@ _DEFAULT_APPS = [
+     AppInfo(app_id="half_duplex_omni", name="Half-Duplex Omni", route="/half_duplex_omni", enabled=False),
+     AppInfo(app_id="omni", name="Omni Full-Duplex", route="/omni", enabled=True),
+     AppInfo(app_id="audio_duplex", name="Audio Full-Duplex", route="/audio_duplex", enabled=True),
++    AppInfo(app_id="pi_voice", name="Pi Agent Voice", route="/pi_voice", enabled=True),
+ ]
+ 
+ 
+diff --git a/static/audio-duplex/audio-duplex-app.js b/static/audio-duplex/audio-duplex-app.js
+index a433707..569e53c 100644
+--- a/static/audio-duplex/audio-duplex-app.js
++++ b/static/audio-duplex/audio-duplex-app.js
+@@ -956,7 +956,7 @@ async function startSession() {
+ 
+     // Build prepare payload
+     const preparePayload = {
+-        config: { length_penalty: parseFloat(document.getElementById('duplexLengthPenalty').value) || 1.05 },
++        config: { length_penalty: parseFloat(document.getElementById('duplexLengthPenalty').value) || 1.18 },
+     };
+     const refBase64 = refAudio.getBase64();
+     if (refBase64) preparePayload.ref_audio_base64 = refBase64;
+diff --git a/static/audio-duplex/audio_duplex.html b/static/audio-duplex/audio_duplex.html
+index fe7406e..fd90a55 100644
+--- a/static/audio-duplex/audio_duplex.html
++++ b/static/audio-duplex/audio_duplex.html
+@@ -111,7 +111,7 @@
+             <div class="cg-body">
+                 <div class="cg-row inline" data-tip="Buffer before playback starts, higher = more stable but more latency">
+                     <span class="cg-label" style="flex:none;">Delay</span>
+-                    <input type="number" class="cg-input-sm" id="playbackDelay" value="200" min="0" max="2000" step="50">
++                    <input type="number" class="cg-input-sm" id="playbackDelay" value="350" min="0" max="2000" step="50">
+                     <span style="font-size:10px;color:#888;">ms</span>
+                 </div>
+                 <div class="cg-row inline" data-tip="Max KV cache size, limits conversation context length">
+@@ -127,7 +127,7 @@
+                 </div>
+                 <div class="cg-row inline" data-tip="Controls AI response length, >1 = longer responses">
+                     <span class="cg-label" style="flex:none;">Length Penalty</span>
+-                    <input type="number" class="cg-input-sm" id="duplexLengthPenalty" value="1.05" min="0.1" max="5.0" step="0.05">
++                    <input type="number" class="cg-input-sm" id="duplexLengthPenalty" value="1.18" min="0.1" max="5.0" step="0.05">
+                     <span style="font-size:10px;color:#888;">&gt;1 = longer</span>
+                 </div>
+             </div>
+diff --git a/static/duplex/lib/duplex-session.js b/static/duplex/lib/duplex-session.js
+index 2bae066..850e789 100644
+--- a/static/duplex/lib/duplex-session.js
++++ b/static/duplex/lib/duplex-session.js
+@@ -290,6 +290,31 @@ export class DuplexSession {
+         }
+     }
+ 
++    /** Speak exact text verbatim using MiniCPM-o 4.5's own native voice (teacher-forced). */
++    speakText(text) {
++        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
++        const cleaned = (text || '').trim();
++        if (!cleaned) return false;
++        this.ws.send(JSON.stringify({
++            type: 'speak_text',
++            text: cleaned,
++        }));
++        return true;
++    }
++
++    /** Inject a text instruction/tool result into the next duplex prefill chunk so MiniCPM-o speaks it natively. */
++    injectText(text, nudgeChunks = 5) {
++        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
++        const cleaned = (text || '').trim();
++        if (!cleaned) return false;
++        this.ws.send(JSON.stringify({
++            type: 'inject_text',
++            text: cleaned,
++            nudge_chunks: nudgeChunks,
++        }));
++        return true;
++    }
++
+     /** Send stop command and cleanup. */
+     stop() {
+         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+@@ -346,10 +371,40 @@ export class DuplexSession {
+         this.pauseState = 'active';
+         this.serverPauseConfirmed = false;
+         this.forceListenActive = false;
++        this._playbackHold = false;
++        this._heldMessages = [];
+         this._queueReject = null;
+     }
+ 
++    /**
++     * Soft-gate browser playback & transcript rendering without sending force_listen
++     * to the model, so MiniCPM-o's turn-taking stays 100% natural during intent routing.
++     * - action='play': replay all buffered speak/audio messages in order
++     * - action='drop': silently discard buffered hallucinated speech (e.g. before speakText)
++     */
++    setPlaybackHold(on, action = 'play') {
++        if (on) {
++            this._playbackHold = true;
++            return;
++        }
++        const buffered = this._heldMessages;
++        this._heldMessages = [];
++        this._playbackHold = false;
++        if (action === 'play' && buffered.length) {
++            for (const m of buffered) {
++                this._handleMessage(m);
++            }
++        }
++    }
++
+     _handleMessage(msg) {
++        if (
++            this._playbackHold &&
++            (msg.type === 'audio_only' || (msg.type === 'result' && !msg.is_listen))
++        ) {
++            this._heldMessages.push(msg);
++            return;
++        }
+         switch (msg.type) {
+             case 'result': this._handleResult(msg); break;
+             case 'audio_only':
+diff --git a/static/index.html b/static/index.html
+index d42e437..0c4afb7 100644
+--- a/static/index.html
++++ b/static/index.html
+@@ -248,6 +248,7 @@
+         turnbased: { css: 'turnbased', icon: '💬', desc: t.turnbasedDesc, nameKey: 'turnbasedChat' },
+         omni:      { css: 'omni',      icon: '🎥', desc: t.omniDesc, nameKey: 'omniFullDuplex' },
+         audio_duplex: { css: 'audio', icon: '🎤', desc: t.audioDuplexDesc, nameKey: 'audioDuplexTitle' },
++        pi_voice:     { css: 'omni',  icon: '🤖', desc: '全双工语音对话联动 Pi Agent Harness，口令操控浏览器搜索/填充与计算。', nameKey: null },
+     };
+     const MOBILE_PREVIEW_CARD = {
+         route: '/mobile',
+diff --git a/worker.py b/worker.py
+index ebffef4..3d62e61 100644
+--- a/worker.py
++++ b/worker.py
+@@ -2591,6 +2591,19 @@ async def duplex_ws(ws: WebSocket):
+                 logger.warning("Duplex interrupt message received (deprecated, use force_listen in audio_chunk)")
+                 await ws.send_json({"type": "interrupted"})
+ 
++            elif msg_type == "speak_text":
++                txt = str(msg.get("text", "")).strip()
++                if txt and hasattr(worker, "queue_speak_text"):
++                    worker.queue_speak_text(txt)
++                    await ws.send_json({"type": "speak_ack", "len": len(txt)})
++
++            elif msg_type == "inject_text":
++                txt = str(msg.get("text", "")).strip()
++                nudge = int(msg.get("nudge_chunks", 5) or 5)
++                if txt and hasattr(worker, "queue_inject_text"):
++                    worker.queue_inject_text(txt, nudge_chunks=nudge)
++                    await ws.send_json({"type": "inject_ack", "len": len(txt)})
++
+             elif msg_type == "stop":
+                 logger.info("Duplex stopped by client")
+                 # Stop 后立即进入非活跃（LOADING）状态，避免新会话被过早接入

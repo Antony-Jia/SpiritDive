@@ -1,0 +1,396 @@
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 28c7666..6f3574d 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -28,6 +28,15 @@
+ #ifdef _WIN32
+ #include <fcntl.h>
+ #include <io.h>
++#include <cstddef>
++#ifndef _SSIZE_T_DEFINED
++#define _SSIZE_T_DEFINED
++using ssize_t = ptrdiff_t;
++#endif
++struct iovec {
++    void * iov_base;
++    size_t iov_len;
++};
+ #else
+ #include <fcntl.h>
+ #include <sys/uio.h>
+diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
+index d3d351b..44c74ea 100644
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -3880,6 +3880,7 @@ std::atomic<bool> t2w_thread_running(true);
+ struct DuplexEncodeReq {
+     std::string aud_fname;
+     std::string img_fname;
++    std::string user_text;
+     int         index;
+     int         max_slice_nums;  // -1 = 使用全局
+ };
+@@ -3887,6 +3888,7 @@ struct DuplexEncodeReq {
+ struct DuplexPrefillPacket {
+     std::vector<std::vector<float>> vision_embed;  // [0]=overview, [1..]=slices
+     std::vector<float>              audio_embed;
++    std::string                     user_text;
+     int                             index = 0;
+ };
+ 
+@@ -3946,7 +3948,8 @@ static void duplex_stop_threads(omni_context * ctx_omni);
+ static bool duplex_prefill(omni_context * ctx_omni,
+                            const std::string & aud_fname,
+                            const std::string & img_fname,
+-                           int index, int max_slice_nums);
++                           int index, int max_slice_nums,
++                           const std::string & user_text = "");
+ static bool duplex_decode(omni_context * ctx_omni,
+                           const std::string & debug_dir,
+                           int round_idx);
+@@ -9388,7 +9391,8 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params *
+         if (!req) continue;
+ 
+         DuplexPrefillPacket * packet = new DuplexPrefillPacket();
+-        packet->index = req->index;
++        packet->index     = req->index;
++        packet->user_text = req->user_text;
+ 
+         const bool has_img = !req->img_fname.empty() && ctx_omni->ctx_vision != nullptr;
+         const bool has_aud = !req->aud_fname.empty();
+@@ -9647,6 +9651,7 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
+     DuplexPipeline * dup = ctx_omni->duplex;
+     if (!dup->emb_cache.initialized) return false;
+     if (dup->emb_cache.hidden_size != hidden_size) return false;
++    if (!packet->user_text.empty()) return false;  // text injection uses multi-step eval_string path
+ 
+     auto t_begin  = std::chrono::high_resolution_clock::now();
+     int  n_past_0 = ctx_omni->n_past;
+@@ -9785,6 +9790,11 @@ static void duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
+                                  n_audio_tokens, params->n_batch, &ctx_omni->n_past);
+             }
+         }
++        if (!packet->user_text.empty()) {
++            print_with_timestamp("Duplex prefill: injecting user_text (%zu bytes)\n", packet->user_text.size());
++            eval_string(ctx_omni, params, packet->user_text.c_str(),
++                        params->n_batch, &ctx_omni->n_past, false);
++        }
+ 
+         if (ctx_omni->sliding_window_config.mode != "off") {
+             std::string input_type = has_vision ? "omni" : "audio";
+@@ -9883,6 +9893,110 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+         return true;
+     }
+ 
++    // ---- teacher-forced verbatim speak_text（同音色零幻觉播报）----
++    if (!ctx_omni->pending_speak_text.empty()) {
++        std::string forced_text = std::move(ctx_omni->pending_speak_text);
++        ctx_omni->pending_speak_text.clear();
++        ctx_omni->ended_with_listen     = false;
++        ctx_omni->slide_last_was_listen = false;
++        ctx_omni->current_turn_ended    = false;
++
++        print_with_timestamp("Duplex decode: teacher-forcing speak_text (%zu bytes)\n", forced_text.size());
++
++        const int llm_n_embd = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
++        const auto forced_tokens = common_tokenize(ctx_omni->ctx_llama, forced_text, /*add_special=*/false, /*parse_special=*/false);
++        const size_t n_tok = forced_tokens.size();
++
++        // Feed <|speak|> token first so LLM/KV enters speak state
++        if (ctx_omni->special_token_speak >= 0) {
++            float * dummy_h = nullptr;
++            common_sampler_accept(ctx_omni->ctx_sampler, ctx_omni->special_token_speak, true);
++            eval_id_with_hidden(ctx_omni, params, ctx_omni->special_token_speak, &ctx_omni->n_past, dummy_h);
++        }
++
++        // Natural Chinese duplex rate: 26 audio tokens ~= 1.0s ~= 2-3 Chinese chars (~6-9 UTF-8 bytes).
++        // Qwen BPE can pack a 2-char Chinese word into 1 token, so flush by BOTH token count AND UTF-8 bytes
++        // to guarantee zero rushed/truncated syllables!
++        const int max_tokens_per_chunk = 2;
++        const size_t max_bytes_per_chunk = 9;
++        std::string chunk_text;
++        std::vector<llama_token> chunk_token_ids;
++        std::vector<float>       chunk_hidden_states;
++
++        // Push the full valid UTF-8 forced_text to SSE once (avoids split multi-byte UTF-8 across chunks)
++        {
++            std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
++            ctx_omni->text_queue.push_back(forced_text);
++            ctx_omni->text_cv.notify_all();
++        }
++
++        auto flush_chunk = [&](bool is_final_chunk) {
++            if (ctx_omni->use_tts && ctx_omni->tts_thread_info && (!chunk_token_ids.empty() || is_final_chunk)) {
++                LLMOut * llm_out = new LLMOut();
++                llm_out->text           = chunk_text;
++                llm_out->n_past         = ctx_omni->n_past;
++                llm_out->llm_finish     = is_final_chunk;
++                llm_out->debug_dir      = debug_dir;
++                llm_out->token_ids      = std::move(chunk_token_ids);
++                llm_out->hidden_states  = std::move(chunk_hidden_states);
++                llm_out->n_embd         = llm_n_embd;
++                llm_out->is_end_of_turn = is_final_chunk;
++
++                std::unique_lock<std::mutex> lock(ctx_omni->tts_thread_info->mtx);
++                ctx_omni->tts_thread_info->cv.wait(lock, [&]{
++                    return ctx_omni->tts_thread_info->queue.size() < (size_t)ctx_omni->tts_thread_info->MAX_QUEUE_SIZE;
++                });
++                ctx_omni->tts_thread_info->queue.push(llm_out);
++                lock.unlock();
++                ctx_omni->tts_thread_info->cv.notify_all();
++            }
++            chunk_text.clear();
++            chunk_token_ids.clear();
++            chunk_hidden_states.clear();
++        };
++
++        for (size_t i = 0; i < n_tok && !ctx_omni->break_event.load(); ++i) {
++            llama_token tid = forced_tokens[i];
++            float * hidden_states = nullptr;
++            common_sampler_accept(ctx_omni->ctx_sampler, tid, true);
++            eval_id_with_hidden(ctx_omni, params, tid, &ctx_omni->n_past, hidden_states);
++            if (hidden_states != nullptr && is_valid_tts_token(tid)) {
++                chunk_token_ids.push_back(tid);
++                chunk_hidden_states.insert(chunk_hidden_states.end(), hidden_states, hidden_states + llm_n_embd);
++                chunk_text += common_token_to_piece(ctx_omni->ctx_llama, tid);
++            }
++            if ((int)chunk_token_ids.size() >= max_tokens_per_chunk || chunk_text.size() >= max_bytes_per_chunk) {
++                flush_chunk(false);
++            }
++        }
++
++        // Properly close turn & duplex unit so subsequent turns stay aligned
++        if (ctx_omni->special_token_turn_eos >= 0) {
++            std::vector<llama_token> t = {ctx_omni->special_token_turn_eos};
++            eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past);
++        }
++        if (ctx_omni->special_token_chunk_eos >= 0) {
++            std::vector<llama_token> t = {ctx_omni->special_token_chunk_eos};
++            eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past);
++        }
++        if (ctx_omni->special_token_unit_end >= 0) {
++            std::vector<llama_token> t = {ctx_omni->special_token_unit_end};
++            eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past);
++        }
++
++        flush_chunk(true);
++        ctx_omni->current_turn_ended = true;
++        {
++            std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
++            ctx_omni->text_queue.push_back("__END_OF_TURN__");
++            ctx_omni->text_done_flag = true;
++            ctx_omni->text_streaming = false;
++            ctx_omni->text_cv.notify_all();
++        }
++        print_with_timestamp("Duplex decode: teacher-forced speak_text done (%zu tokens)\n", n_tok);
++        return true;
++    }
++
+     // ---- 采样主循环（搬自老 stream_decode duplex 分支） ----
+     const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
+     const int step_size   = 10;   // chunk 推送给 TTS 的 LLM token 数量
+@@ -10217,7 +10331,8 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
+ static bool duplex_prefill(omni_context * ctx_omni,
+                            const std::string & aud_fname,
+                            const std::string & img_fname,
+-                           int index, int max_slice_nums) {
++                           int index, int max_slice_nums,
++                           const std::string & user_text) {
+     if (!ctx_omni || !ctx_omni->duplex) {
+         LOG_ERR("duplex_prefill: pipeline not initialized\n");
+         return false;
+@@ -10227,6 +10342,7 @@ static bool duplex_prefill(omni_context * ctx_omni,
+     DuplexEncodeReq * req = new DuplexEncodeReq();
+     req->aud_fname      = aud_fname;
+     req->img_fname      = img_fname;
++    req->user_text      = user_text;
+     req->index          = index;
+     req->max_slice_nums = max_slice_nums;
+ 
+@@ -10298,7 +10414,7 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
+     //   仍沿用下方原逻辑；线程启动点会在原逻辑末尾调用 duplex_start_threads。
+     if (ctx_omni->duplex_mode && ctx_omni->async && index > 0
+         && ctx_omni->system_prompt_initialized && ctx_omni->duplex != nullptr) {
+-        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums);
++        return duplex_prefill(ctx_omni, aud_fname, img_fname, index, max_slice_nums, text);
+     }
+ 
+     // 只有在新一轮开始时 (index == 0) 才需要等待上一轮 TTS 完成
+diff --git a/tools/omni/omni.h b/tools/omni/omni.h
+index 8f15233..c69ca9a 100644
+--- a/tools/omni/omni.h
++++ b/tools/omni/omni.h
+@@ -316,6 +316,10 @@ struct omni_context {
+     // 1.0: Python 默认
+     float listen_prob_scale = 1.0f;
+ 
++    // Teacher-forced verbatim speech text (used by voice+agent bridge so MiniCPM-o
++    // speaks tool acks and tool results natively in its own voice without hallucinating)
++    std::string pending_speak_text = "";
++
+     // 会话开局强制 LISTEN 的 chunk 数（与 Python duplex_config.force_listen_count 对齐）
+     // 防止 browser 打开 MediaStreamTrack 时的瞬态噪声 + 强 system prompt 组合
+     // 导致模型在第一 chunk 就 SPEAK 产生"抢答"。
+diff --git a/tools/server/server-omni.cpp b/tools/server/server-omni.cpp
+index 851038a..3e0fc64 100644
+--- a/tools/server/server-omni.cpp
++++ b/tools/server/server-omni.cpp
+@@ -48,7 +48,7 @@ static void res_error(httplib::Response & res, const json & err) {
+ }
+ 
+ static bool server_sent_event(httplib::DataSink & sink, const json & ev) {
+-    std::string str = "data: " + ev.dump() + "\n\n";
++    std::string str = "data: " + ev.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
+     return sink.write(str.data(), str.size());
+ }
+ 
+@@ -194,15 +194,68 @@ int main(int argc, char ** argv) {
+             return;
+         }
+ 
++        octx->async = true;
++        octx->duplex_mode = duplex_mode;
++
+         // voice clone / assistant prompt
+-        if (data.contains("voice_clone_prompt")) octx->omni_voice_clone_prompt = data["voice_clone_prompt"];
+-        if (data.contains("assistant_prompt")) octx->omni_assistant_prompt = data["assistant_prompt"];
++        if (data.contains("voice_clone_prompt") && data.at("voice_clone_prompt").is_string()) {
++            const std::string vcp = data.at("voice_clone_prompt").get<std::string>();
++            octx->audio_voice_clone_prompt = vcp;
++            octx->omni_voice_clone_prompt = vcp;
++        }
++        if (data.contains("assistant_prompt") && data.at("assistant_prompt").is_string()) {
++            const std::string ap = data.at("assistant_prompt").get<std::string>();
++            octx->audio_assistant_prompt = ap;
++            octx->omni_assistant_prompt = ap;
++        }
++
++        // optional: voice cloning audio + system prompt prefill during init, index=0
++        bool voice_audio_used = false;
++        if (!voice_audio.empty()) {
++            if (!stream_prefill(octx, voice_audio, "", 0)) {
++                omni_free(octx);
++                res_error(res, format_error_response("stream_prefill(voice_audio) failed"));
++                return;
++            }
++            if (octx->llm_thread_info) {
++                octx->llm_thread_info->start = std::chrono::steady_clock::now();
++            }
++            voice_audio_used = true;
++        }
+ 
+         {
+             std::lock_guard<std::mutex> lock(state.octx_mutex);
+             state.octx = octx;
+         }
+ 
++        res_ok(res, {
++            {"success", true},
++            {"media_type", media_type},
++            {"use_tts", use_tts},
++            {"voice_audio_used", voice_audio_used}
++        });
++    });
++
++    // POST /v1/stream/break
++    svr.Post("/v1/stream/break", [&](const httplib::Request & req, httplib::Response & res) {
++        json data = req.body.empty() ? json::object() : json::parse(req.body);
++        {
++            std::lock_guard<std::mutex> lock(state.octx_mutex);
++            if (state.octx == nullptr) {
++                res_error(res, format_error_response("omni context not initialized. call /v1/stream/omni_init first"));
++                return;
++            }
++            std::string reason = json_value<std::string>(data, "reason", "user_interrupt");
++            LOG_INF("break requested, reason=%s\n", reason.c_str());
++            state.octx->break_event = true;
++            state.octx->current_turn_ended = true;
++            {
++                std::lock_guard<std::mutex> text_lock(state.octx->text_mtx);
++                state.octx->text_queue.clear();
++                state.octx->text_done_flag = true;
++            }
++            state.octx->text_cv.notify_all();
++        }
+         res_ok(res, {{"success", true}});
+     });
+ 
+@@ -263,7 +316,7 @@ int main(int argc, char ** argv) {
+         bool stream = data.value("stream", true);
+         int round_idx = data.value("round_idx", -1);
+ 
+-        // length_penalty
++        // length_penalty & listen_prob_scale
+         if (data.contains("length_penalty") && data.at("length_penalty").is_number()) {
+             float lp = data.at("length_penalty").get<float>();
+             std::lock_guard<std::mutex> lock(state.octx_mutex);
+@@ -271,6 +324,31 @@ int main(int argc, char ** argv) {
+                 state.octx->length_penalty = lp;
+             }
+         }
++        if (data.contains("listen_prob_scale") && data.at("listen_prob_scale").is_number()) {
++            float lps = data.at("listen_prob_scale").get<float>();
++            std::lock_guard<std::mutex> lock(state.octx_mutex);
++            if (state.octx != nullptr) {
++                state.octx->listen_prob_scale = lps;
++            }
++        }
++        if (data.contains("force_listen") && data.at("force_listen").is_boolean() && data.at("force_listen").get<bool>()) {
++            std::lock_guard<std::mutex> lock(state.octx_mutex);
++            if (state.octx != nullptr && state.octx->force_listen_count <= state.octx->force_listen_used) {
++                state.octx->force_listen_count = state.octx->force_listen_used + 1;
++            }
++        }
++        if (data.contains("speak_text") && data.at("speak_text").is_string()) {
++            std::string st = data.at("speak_text").get<std::string>();
++            if (!st.empty()) {
++                std::lock_guard<std::mutex> lock(state.octx_mutex);
++                if (state.octx != nullptr) {
++                    state.octx->break_event = false;
++                    state.octx->pending_speak_text = st;
++                    // Cancel any pending force_listen so verbatim readout fires immediately
++                    state.octx->force_listen_count = state.octx->force_listen_used;
++                }
++            }
++        }
+ 
+         if (!stream) {
+             bool ok = false;
+@@ -286,9 +364,9 @@ int main(int argc, char ** argv) {
+             return;
+         }
+ 
+-        // SSE streaming
++        // SSE streaming (capture debug_dir and round_idx by value — local vars expire on return!)
+         res.set_chunked_content_provider("text/event-stream",
+-            [&](size_t, httplib::DataSink & sink) -> bool {
++            [&state, debug_dir, round_idx](size_t, httplib::DataSink & sink) -> bool {
+                 // reset state
+                 {
+                     std::lock_guard<std::mutex> lock(state.octx->text_mtx);
+@@ -298,7 +376,7 @@ int main(int argc, char ** argv) {
+                 }
+ 
+                 // start decode in background thread
+-                std::thread worker([&](std::string dd, int ri) {
++                std::thread worker([&state](std::string dd, int ri) {
+                     std::lock_guard<std::mutex> lock(state.octx_mutex);
+                     (void) stream_decode(state.octx, dd, ri);
+                 }, debug_dir, round_idx);
+@@ -317,7 +395,7 @@ int main(int argc, char ** argv) {
+ 
+                         json ev;
+                         if (frag == "__IS_LISTEN__") {
+-                            ev = {{"content", ""}, {"stop", false}, {"is_listen", true}, {"end_of_turn", true}};
++                            ev = {{"content", ""}, {"stop", false}, {"is_listen", true}, {"end_of_turn", false}};
+                         } else if (frag == "__END_OF_TURN__") {
+                             ev = {{"content", ""}, {"stop", true}, {"is_listen", false}, {"end_of_turn", true}};
+                         } else {
+@@ -339,6 +417,7 @@ int main(int argc, char ** argv) {
+                 // send done
+                 static const std::string ev_done = "data: [DONE]\n\n";
+                 sink.write(ev_done.data(), ev_done.size());
++                sink.done();
+                 return true;
+             });
+     });

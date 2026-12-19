@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpiritDive — 语音双工 × Pi Agent</title>
+  <link rel="stylesheet" href="/static/pi-voice/pi-voice.css" />
+</head>
+<body>
+  <header class="pv-header">
+    <div class="pv-header-left">
+      <div class="pv-brand">
+        <span class="pv-logo">SD</span>
+        <div>
+          <h1>SpiritDive</h1>
+          <span class="pv-sub">MiniCPM-o 4.5 双工语音 × Pi Agent Harness</span>
+        </div>
+      </div>
+      <nav class="nav-links">
+        <a href="/">Home</a>
+        <a href="/audio_duplex">Audio Full-Duplex</a>
+        <a href="/pi_voice" class="active">Pi Agent Voice</a>
+      </nav>
+    </div>
+    <div class="pv-header-right">
+      <span class="pv-pill" id="voiceHealthPill">语音服务检测中...</span>
+      <span class="pv-pill" id="jevHealthPill">Jev 检测中...</span>
+      <span class="pv-pill" id="piHealthPill">Pi 检测中...</span>
+    </div>
+  </header>
+
+  <main class="pv-grid">
+    <!-- Left Panel: Full-Duplex Voice + Live ASR Transcript -->
+    <section class="pv-card pv-voice-panel">
+      <div class="pv-card-head">
+        <h2>🎙️ 双工语音对话</h2>
+        <span class="pv-badge" id="voiceStateBadge">待机</span>
+      </div>
+
+      <div class="pv-wave-wrap">
+        <canvas id="waveCanvas" width="600" height="84"></canvas>
+        <div class="pv-wave-overlay" id="waveHint">点击「开始通话」开启双工语音</div>
+      </div>
+
+      <div class="pv-controls">
+        <button class="pv-btn pv-btn-primary" id="btnStartVoice">开始通话</button>
+        <button class="pv-btn" id="btnForceListen" disabled>强制听我说</button>
+        <button class="pv-btn" id="btnStopVoice" disabled>结束通话</button>
+        <button class="pv-btn pv-btn-ghost" id="btnClearLog">清空记录</button>
+      </div>
+
+      <div class="pv-settings-row">
+        <label class="pv-field">
+          <span>Delay (ms)</span>
+          <input type="number" id="inpDelay" value="350" min="0" max="2000" step="50" />
+        </label>
+        <label class="pv-field">
+          <span>Length Penalty（建议 1.0~1.12）</span>
+          <input type="number" id="inpLengthPenalty" value="1.05" min="0.5" max="3.0" step="0.02" autocomplete="off" />
+        </label>
+      </div>
+
+      <div class="pv-asr-box">
+        <div class="pv-asr-head">
+          <label class="pv-check">
+            <input type="checkbox" id="chkAsr" checked />
+            <span>同步识别我说的话（浏览器中文 ASR）</span>
+          </label>
+          <span class="pv-asr-status" id="asrStatus">未启动</span>
+        </div>
+        <div class="pv-asr-live" id="asrLiveText"></div>
+      </div>
+
+      <div class="pv-dispatch-bar">
+        <label class="pv-check">
+          <input type="checkbox" id="chkAutoDispatch" autocomplete="off" checked />
+          <span>每轮对话结束后自动派发给 Pi</span>
+        </label>
+        <label class="pv-check">
+          <input type="checkbox" id="chkJevRouter" autocomplete="off" checked />
+          <span>使用 Jev 语义路由判断是否唤醒 Pi（不可用时回退规则）</span>
+        </label>
+        <label class="pv-check">
+          <input type="checkbox" id="chkFillerAck" autocomplete="off" checked />
+          <span>判断期间先播原生垫话（隐藏 Jev 延迟，避免抢答）</span>
+        </label>
+        <label class="pv-check">
+          <input type="checkbox" id="chkSpeakResult" checked />
+          <span>用同一语音模型播报 Pi 结果（原生声音，等待期间静音）</span>
+        </label>
+      </div>
+
+      <div class="pv-transcript" id="transcriptBox">
+        <div class="pv-empty">对话记录会显示在这里：包括你的识别口令与 AI 的双工回复。<br />说完后可自动派发，或点击「发送当前对话给 Pi」。</div>
+      </div>
+
+      <div class="pv-voice-footer">
+        <button class="pv-btn pv-btn-accent" id="btnSendDialogue">将最近对话发给 Pi 执行 ↗</button>
+      </div>
+    </section>
+
+    <!-- Right Panel: Pi Agent Harness Console -->
+    <section class="pv-card pv-pi-panel">
+      <div class="pv-card-head">
+        <h2>🤖 Pi Agent Harness 执行台</h2>
+        <span class="pv-badge" id="piStateBadge">空闲</span>
+      </div>
+
+      <div class="pv-pi-config">
+        <label class="pv-field">
+          <span>模式</span>
+          <select id="selPiMode">
+            <option value="browser" selected>浏览器操控 + 计算 (ego-browser)</option>
+            <option value="calc">仅计算 / 问答 (bash)</option>
+            <option value="full">完整工具 (Full)</option>
+          </select>
+        </label>
+        <label class="pv-field">
+          <span>Provider</span>
+          <input type="text" id="inpProvider" value="deepseek" placeholder="留空用默认" />
+        </label>
+        <label class="pv-field">
+          <span>Model</span>
+          <input type="text" id="inpModel" value="deepseek-flash" placeholder="留空用默认" />
+        </label>
+        <label class="pv-field pv-field-wide">
+          <span>工作目录 (CWD)</span>
+          <input type="text" id="inpCwd" value="D:/Code/SpiritDive" />
+        </label>
+      </div>
+
+      <div class="pv-chips">
+        <span class="pv-chips-label">快捷测试：</span>
+        <button class="pv-chip" data-cmd="帮我精确计算 (1234 + 5678) * 9 等于多少，用简洁中文回答">计算 (1234+5678)*9</button>
+        <button class="pv-chip" data-cmd="用 ego-browser 打开 https://www.baidu.com 并搜索 RTX 4060 Ti 16G，读取前 3 条标题并保持页面打开">百度搜索 4060 Ti</button>
+        <button class="pv-chip" data-cmd="用 ego-browser 打开 https://example.com 并告诉我页面标题和正文概要，保持页面打开">打开 example.com</button>
+      </div>
+
+      <div class="pv-cmd-row">
+        <textarea id="inpCommand" rows="2" placeholder="输入或通过语音生成指令，例如：帮我打开百度搜索天气预报 / 算一下 2 的 32 次方"></textarea>
+        <div class="pv-cmd-actions">
+          <button class="pv-btn pv-btn-accent" id="btnRunPi">执行</button>
+          <button class="pv-btn pv-btn-danger" id="btnStopPi" disabled>停止</button>
+        </div>
+      </div>
+
+      <div class="pv-output-section">
+        <div class="pv-subhead">
+          <span>实时执行过程</span>
+          <span class="pv-meta" id="piRunMeta">—</span>
+        </div>
+        <div class="pv-stream" id="piStreamBox">
+          <div class="pv-empty">等待指令… 你可以在左侧说话，或直接点击快捷测试 / 输入指令执行。</div>
+        </div>
+      </div>
+
+      <div class="pv-history-section">
+        <div class="pv-subhead">
+          <span>最近任务记录</span>
+          <button class="pv-link-btn" id="btnRefreshHistory">刷新</button>
+        </div>
+        <div class="pv-history" id="piHistoryBox">
+          <div class="pv-empty-sm">暂无记录</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/pi-voice/pi-voice-app.js"></script>
+</body>
+</html>
